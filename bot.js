@@ -46,6 +46,15 @@ console.log('DISCORD_DIAGNOSTIC_READ_ONLY', { enabled: diagnosticReadOnly });
 const canaryConfig = (() => {
   const mode = String(process.env.DISCORD_RUNTIME_MODE || '').trim().toUpperCase();
   if (!mode || mode === 'OBSERVER') return { mode: 'OBSERVER' };
+  if (mode === 'NOTIFY') {
+    // M2: automatic notification for post-watermark rows ONLY. Backlog protection = row watermark
+    // bootstrapped from the durable Discord channel scan; legacy unsynced batch is never consumed.
+    if (!/^\d{15,22}$/.test(String(cfg.newChannel || '').trim())) { console.error('M2_CONFIG_INVALID', { reason: 'invalid_notification_channel' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+    if (!diagnosticReadOnly) { console.error('M2_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+    const initialRaw = String(process.env.DISCORD_NOTIFY_INITIAL_ROW || '').trim();
+    const initialRow = /^\d+$/.test(initialRaw) ? parseInt(initialRaw, 10) : null;
+    return { mode: 'NOTIFY', initialRow };
+  }
   if (mode !== 'CANARY') { console.error('CANARY_CONFIG_INVALID', { reason: 'unknown_runtime_mode', mode }); return { mode: 'OBSERVER', requestedInvalid: true }; }
   const taskId = String(process.env.DISCORD_CANARY_TASK_ID || '').trim().toUpperCase();
   const channelId = String(process.env.DISCORD_CANARY_CHANNEL_ID || '').trim();
@@ -60,6 +69,7 @@ const canaryChannelId = canaryConfig.channelId || null;
 // Review finding #1 fix: when canary was EXPLICITLY requested but the config is invalid, the pre-existing
 // guard=false full-sync path must NOT boot (halt instead) — default OBSERVER (no RUNTIME_MODE) is untouched.
 const canaryRequestedInvalid = canaryConfig.requestedInvalid === true;
+const notifyInitialRow = canaryConfig.initialRow !== undefined ? canaryConfig.initialRow : null;
 console.log('DISCORD_RUNTIME_MODE', { mode: runtimeMode, canaryTaskId, canaryChannelId: canaryChannelId || null });
 const client = new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent],rest:{retries:0, rejectOnRateLimit:(d)=>Boolean(d)&&d.route==='/gateway/bot', invalidRequestWarningInterval:100, timeout:15e3, offset:50, globalRequestsPerSecond:50}});
 // DIAG-06E-P2c-R13 PATCH B - bounded gateway 429 + safe observability.
@@ -113,6 +123,7 @@ app.listen(Number(process.env.PORT) || 3000, () => console.log('Health server re
 
 function apiProblem(action, data) {
   let msg = data?.message || data?.code || 'API returned an invalid response';
+  if (data?.code) msg = `${data.code}: ${msg}`;
   throw new Error(`${action}: ${msg}`);
 }
 async function api(action, data = {}) {
@@ -120,7 +131,10 @@ async function api(action, data = {}) {
   const canaryFinalize = runtimeMode === 'CANARY'
     && (action === 'claimSync' || action === 'discordInfo')
     && idOf(data && data.requestId).toUpperCase() === canaryTaskId;
-  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action) && !canaryFinalize) {
+  // M2 NOTIFY allowance: claimSync/discordInfo only for rows the watermark pipeline surfaces
+  // (server-side claimSync fence remains the eligibility boundary).
+  const notifyFinalize = runtimeMode === 'NOTIFY' && (action === 'claimSync' || action === 'discordInfo');
+  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action) && !canaryFinalize && !notifyFinalize) {
     throw new Error(`DIAGNOSTIC_READ_ONLY: write action blocked (${action})`);
   }
   const res = await axios.post(cfg.url, { ...data, action, apiToken: cfg.token }, {
@@ -289,6 +303,12 @@ function startPolling() {
     loop().catch(err=>console.error('CANARY_POLL_LOOP_ERROR:',err));
     return;
   }
+  if (runtimeMode === 'NOTIFY') {
+    // M2: watermark-based new-task loop; backlog rows are never consumed.
+    const loop=async()=>{ await notifyPoll(); setTimeout(loop,15000); };
+    loop().catch(err=>console.error('M2_POLL_LOOP_ERROR:',err));
+    return;
+  }
   if (diagnosticReadOnly) {
     console.log('DIAGNOSTIC_READ_ONLY: polling loop not started');
     return;
@@ -347,6 +367,94 @@ async function canaryPoll() {
     finally { processing.delete(canaryTaskId); }
   } catch(err) { console.error('CANARY_POLL_ERROR:',err.message); }
   finally { polling=false; }
+}
+// ===== M2 NOTIFY: automatic notification for newly created tasks (post-watermark rows only) =====
+// Watermark = master row number of the newest announced task. Bootstrapped from the DURABLE Discord
+// channel scan (server SYNCED fence covers any scan-window loss). Legacy unsynced batch is never
+// consumed in NOTIFY mode, so the 100-row cap + historical backlog can never starve or leak sends.
+let notifyWatermarkRow = null;
+let m2ApiMissingLogged = false;
+async function notifyBootstrap(channel) {
+  if (notifyInitialRow !== null) {
+    notifyWatermarkRow = notifyInitialRow;
+    console.log('M2_WATERMARK_BOOTSTRAP', { row: notifyWatermarkRow, from: 'env-initial-row' });
+    return;
+  }
+  const scan = await scanRecentTasks(channel, 300);
+  const newestAnnouncedId = scan.found.keys().next().value; // scan.found is newest-first
+  if (!newestAnnouncedId) {
+    console.error('M2_WATERMARK_REQUIRED: no announcement history and no DISCORD_NOTIFY_INITIAL_ROW; refusing to start (backlog protection)');
+    return;
+  }
+  const task = await api('task', { requestId: newestAnnouncedId });
+  if (!task || !task.requestId || typeof task.rowNumber !== 'number') {
+    console.error('M2_API_EXTENSION_MISSING: task response lacks rowNumber (Thin extension not deployed); set DISCORD_NOTIFY_INITIAL_ROW to arm manually');
+    return;
+  }
+  notifyWatermarkRow = task.rowNumber;
+  console.log('M2_WATERMARK_BOOTSTRAP', { row: notifyWatermarkRow, from: 'discord-scan', taskId: newestAnnouncedId });
+}
+async function notifyPoll() {
+  if (runtimeMode !== 'NOTIFY') return;
+  if (polling) return;
+  polling = true;
+  try {
+    const channel = await client.channels.fetch(cfg.newChannel);
+    if (!channel || typeof channel.send !== 'function' || !channel.messages) throw new Error('Notification channel is not sendable/readable');
+    if (notifyWatermarkRow === null) { await notifyBootstrap(channel); if (notifyWatermarkRow === null) return; }
+    let batch;
+    try {
+      batch = await api('newTasks', { afterRow: notifyWatermarkRow, limit: 20 });
+    } catch (err) {
+      if (!m2ApiMissingLogged && /INVALID_ACTION/.test(err.message)) {
+        m2ApiMissingLogged = true;
+        console.error('M2_API_EXTENSION_MISSING: Thin API has no newTasks action yet; NOTIFY idles (no backlog consumption)');
+      } else {
+        console.error('M2_POLL_ERROR:', err.message);
+      }
+      return;
+    }
+    if (!Array.isArray(batch)) throw new Error('newTasks returned non-array');
+    for (const task of batch) {
+      const row = Number(task.rowNumber);
+      if (!task || !task.requestId || !Number.isFinite(row) || row <= notifyWatermarkRow) continue;
+      if (processing.has(task.requestId)) continue;
+      processing.add(task.requestId);
+      try {
+        const scan = await scanRecentTasks(channel, 300);
+        let existing = scan.found.get(String(task.requestId).trim().toUpperCase());
+        if (task.messageId && !existing) {
+          try { existing = await channel.messages.fetch(String(task.messageId)); } catch (_) {}
+        }
+        if (existing) {
+          console.log('M2_PERSIST_RESULT', { path: 'reconcile-scan', requestId: task.requestId, messageId: existing.id });
+          await api('discordInfo', { requestId: task.requestId, messageId: existing.id, channelId: existing.channel.id, messageUrl: existing.url });
+          notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
+          continue; // already posted; never resend
+        }
+        const state = String(task.syncStatus || '').toUpperCase();
+        if (state === 'POSTING' || state === 'RECONCILE_REQUIRED' || task.messageId) {
+          if (!warnings.has(task.requestId)) console.error(`M2_RECONCILE_MANUALLY: ${task.requestId} in state ${state || 'HAS_MESSAGE_ID'}; not automatically reposting`);
+          warnings.add(task.requestId);
+          notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
+          continue;
+        }
+        const claim = await api('claimSync', { requestId: task.requestId });
+        console.log('M2_CLAIM_RESULT', { requestId: task.requestId, claimed: Boolean(claim.claimed), reason: claim.reason || null });
+        if (!claim.claimed) { notifyWatermarkRow = Math.max(notifyWatermarkRow, row); continue; }
+        const msg = await channel.send({ embeds: [createTaskEmbed(task, '📋 TASK MỚI')], allowedMentions: { parse: [] } });
+        console.log('M2_SEND_RESULT', { requestId: task.requestId, messageId: msg.id, row });
+        const persist = await api('discordInfo', { requestId: task.requestId, messageId: msg.id, channelId: channel.id, messageUrl: msg.url });
+        console.log('M2_PERSIST_RESULT', { requestId: task.requestId, changed: Boolean(persist.changed), messageId: msg.id });
+        notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
+        console.log('M2_SYNCED:', task.requestId, msg.id, 'row', row);
+      } catch (err) {
+        console.error('M2_TASK_ERROR:', task && task.requestId, err.message);
+        break; // stop at first failure; watermark stays at last success; order preserved for retry
+      } finally { processing.delete(task && task.requestId); }
+    }
+  } catch (err) { console.error('M2_POLL_ERROR:', err.message); }
+  finally { polling = false; }
 }
 async function hasManagerRole(interaction) {
   if (!interaction.inGuild()) return false;
@@ -477,13 +585,18 @@ client.on('interactionCreate',async interaction=>{
 });
 client.once("clientReady", async () => {
   console.log('Logged in:',client.user.tag);
-  if (canaryRequestedInvalid && !diagnosticReadOnly) {
-    console.error('CANARY_CONFIG_HALT: canary requested with invalid config and guard disabled; full sync disabled pending valid canary configuration');
-    return;
-  }
   if (runtimeMode === 'CANARY') {
     console.log('CANARY_GATE_ACTIVE: single-task canary polling enabled', { taskId: canaryTaskId, channelId: canaryChannelId });
     startPolling();
+    return;
+  }
+  if (runtimeMode === 'NOTIFY') {
+    console.log('M2_GATE_ACTIVE: watermark-based new-task notification enabled', { channel: cfg.newChannel });
+    startPolling();
+    return;
+  }
+  if (canaryRequestedInvalid && !diagnosticReadOnly) {
+    console.error('CANARY_CONFIG_HALT: canary requested with invalid config and guard disabled; full sync disabled pending valid canary configuration');
     return;
   }
   if (diagnosticReadOnly) {
