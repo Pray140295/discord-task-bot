@@ -46,17 +46,20 @@ console.log('DISCORD_DIAGNOSTIC_READ_ONLY', { enabled: diagnosticReadOnly });
 const canaryConfig = (() => {
   const mode = String(process.env.DISCORD_RUNTIME_MODE || '').trim().toUpperCase();
   if (!mode || mode === 'OBSERVER') return { mode: 'OBSERVER' };
-  if (mode !== 'CANARY') { console.error('CANARY_CONFIG_INVALID', { reason: 'unknown_runtime_mode', mode }); return { mode: 'OBSERVER' }; }
+  if (mode !== 'CANARY') { console.error('CANARY_CONFIG_INVALID', { reason: 'unknown_runtime_mode', mode }); return { mode: 'OBSERVER', requestedInvalid: true }; }
   const taskId = String(process.env.DISCORD_CANARY_TASK_ID || '').trim().toUpperCase();
   const channelId = String(process.env.DISCORD_CANARY_CHANNEL_ID || '').trim();
-  if (!/^TASK-[0-9]{12}-[0-9A-F]{8}$/.test(taskId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_task_id' }); return { mode: 'OBSERVER' }; }
-  if (!/^\d{15,22}$/.test(channelId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_channel_id' }); return { mode: 'OBSERVER' }; }
-  if (!diagnosticReadOnly) { console.error('CANARY_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER' }; }
+  if (!/^TASK-[0-9]{12}-[0-9A-F]{8}$/.test(taskId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_task_id' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+  if (!/^\d{15,22}$/.test(channelId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_channel_id' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+  if (!diagnosticReadOnly) { console.error('CANARY_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
   return { mode: 'CANARY', taskId, channelId };
 })();
 const runtimeMode = canaryConfig.mode;
 const canaryTaskId = canaryConfig.taskId || null;
 const canaryChannelId = canaryConfig.channelId || null;
+// Review finding #1 fix: when canary was EXPLICITLY requested but the config is invalid, the pre-existing
+// guard=false full-sync path must NOT boot (halt instead) — default OBSERVER (no RUNTIME_MODE) is untouched.
+const canaryRequestedInvalid = canaryConfig.requestedInvalid === true;
 console.log('DISCORD_RUNTIME_MODE', { mode: runtimeMode, canaryTaskId, canaryChannelId: canaryChannelId || null });
 const client = new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent],rest:{retries:0, rejectOnRateLimit:(d)=>Boolean(d)&&d.route==='/gateway/bot', invalidRequestWarningInterval:100, timeout:15e3, offset:50, globalRequestsPerSecond:50}});
 // DIAG-06E-P2c-R13 PATCH B - bounded gateway 429 + safe observability.
@@ -465,6 +468,10 @@ client.on('interactionCreate',async interaction=>{
 });
 client.once("clientReady", async () => {
   console.log('Logged in:',client.user.tag);
+  if (canaryRequestedInvalid && !diagnosticReadOnly) {
+    console.error('CANARY_CONFIG_HALT: canary requested with invalid config and guard disabled; full sync disabled pending valid canary configuration');
+    return;
+  }
   if (runtimeMode === 'CANARY') {
     console.log('CANARY_GATE_ACTIVE: single-task canary polling enabled', { taskId: canaryTaskId, channelId: canaryChannelId });
     startPolling();

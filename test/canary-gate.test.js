@@ -443,22 +443,29 @@ test('10. send succeeded but markSynced failed -> next poll reconciles by scan, 
   assert.ok(getLogs(bot).some(m => m.includes('CANARY_SYNC_ERROR')));
 });
 
-test('10b. claim succeeded, send threw -> POSTING frozen, no resend on next cycle', async () => {
+test('10b. claim succeeded then send threw -> POSTING frozen, never resent on later cycles (review finding #3)', async () => {
   const canary = makeChannel(CANARY_CHANNEL);
-  let failSend = true;
+  let claimCalls = 0;
   const bot = loadBot({
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: 'POSTING' })];
-      if (body.action === 'claimSync') return { success: true, claimed: false, reason: 'NEEDS_RECONCILIATION' };
+      // Server-side truth: after a successful claimSync the row is durably POSTING, so later
+      // unsynced responses carry syncStatus:'POSTING' with no messageId (finalize never ran).
+      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: claimCalls > 0 ? 'POSTING' : '' })];
+      if (body.action === 'claimSync') { claimCalls += 1; return { success: true, claimed: true }; }
     }
   });
-  // first cycle emulates send failure implicitly via NEEDS_RECONCILIATION (server-side POSTING fence)
+  const brokenSend = async () => { throw new Error('send rejected by test'); }; // send throws after a successful claim
+  canary.send = brokenSend;
+  await bot.canaryPoll(); // claim ok, send throws -> CANARY_SYNC_ERROR, POSTING remains
+  canary.send = async payload => { canary.sent += 1; return makeMessage(`sent-x-${canary.sent}`, CANARY_TASK, canary); }; // send works again...
+  await bot.canaryPoll(); // ...but the POSTING fence must hold: reconcile-only, no claim, no send
   await bot.canaryPoll();
-  await bot.canaryPoll();
-  assert.equal(canary.sent, 0);
-  assert.ok(getLogs(bot).every(m => !m.includes('CANARY_SYNCED')));
+  assert.equal(claimCalls, 1, 'claim must never be re-issued after a POSTING-fenced failure');
+  assert.equal(canary.sent, 0, 'frozen POSTING must not auto-repost');
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_SYNC_ERROR')));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_RECONCILE_MANUALLY')));
 });
 
 // ---------- §4.11 No startup deletion ----------
@@ -494,12 +501,77 @@ test('11b. canary startup logs the gate and starts only the canary loop', async 
   assert.ok(getLogs(bot).every(m => !m.includes('CANARY_CONFIG_INVALID')));
 });
 
+// ---------- Review-driven hardening ----------
+test('R1. CANARY + invalid config + guard=false -> HALT (no full-sync boot, review finding #1)', async () => {
+  const newCh = makeChannel('new-channel');
+  const bot = loadBot({
+    channels: { 'new-channel': newCh },
+    env: { DISCORD_RUNTIME_MODE: 'CANARY', DISCORD_CANARY_TASK_ID: 'BAD', DISCORD_DIAGNOSTIC_READ_ONLY: 'false' },
+    apiHandler: body => {
+      if (body.action === 'unsynced') return [makeTask(OTHER_TASK_1), makeTask(OTHER_TASK_2)];
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true };
+    }
+  });
+  await bot.handlers.clientReady();
+  await new Promise(r => setImmediate(r));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_CONFIG_INVALID')));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_CONFIG_HALT')));
+  assert.equal(bot.timers.filter(ms => ms === 15000).length, 0, 'no polling loop may start');
+  assert.equal(bot.axiosCalls.length, 0, 'no API calls at all');
+  assert.equal(newCh.sent, 0, 'no sends to any channel');
+});
+
+test('R2. interactions and chat commands are blocked in canary mode (review finding #4)', async () => {
+  const bot = loadBot({ env: CANARY_ENV });
+  const calls = { deferReply: 0, editReply: 0, reply: 0, roleFetch: 0 };
+  await bot.handlers.interactionCreate({
+    customId: `assign_DESIGNER`,
+    user: { id: 'user-1' },
+    message: { embeds: [{ fields: [{ name: 'Request ID', value: CANARY_TASK }] }], edit: async () => {} },
+    isButton: () => true,
+    inGuild: () => true,
+    guild: { members: { fetch: async () => { calls.roleFetch += 1; return { roles: { cache: new Map() } }; } } },
+    deferReply: async () => { calls.deferReply += 1; },
+    editReply: async () => { calls.editReply += 1; },
+    reply: async () => { calls.reply += 1; },
+    deferred: false,
+    replied: false
+  });
+  await bot.handlers.messageCreate({
+    author: { bot: false },
+    content: `!notify ${CANARY_TASK}`,
+    member: { roles: { cache: { has: () => true } } },
+    reply: async () => { calls.reply += 1; }
+  });
+  assert.deepEqual(calls, { deferReply: 0, editReply: 0, reply: 0, roleFetch: 0 });
+  assert.equal(bot.axiosCalls.length, 0);
+});
+
+test('R3. messageId persisted but unfetchable -> freeze via messageId term, no resend, no claim', async () => {
+  const canary = makeChannel(CANARY_CHANNEL);
+  const bot = loadBot({
+    channels: { [CANARY_CHANNEL]: canary },
+    env: CANARY_ENV,
+    apiHandler: body => {
+      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: '9999999999999' })];
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+    }
+  });
+  await bot.canaryPoll(); // scan empty; fetch('9999...') throws (unknown message); task.messageId truthy -> reconcile freeze
+  await bot.canaryPoll();
+  assert.equal(canary.sent, 0);
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 0);
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_RECONCILE_MANUALLY')));
+});
+
 // ---------- static source guards ----------
 test('source: no message deletion, no bulk delete, guard set unchanged, canary scope enforced', () => {
   assert.equal(/\.messages\.delete\(|bulkDelete\(/.test(BOT_SOURCE), false);
   assert.match(BOT_SOURCE, /DIAGNOSTIC_WRITE_ACTIONS = new Set\(\['assign','status','claimSync','discordInfo'\]\)/);
   assert.match(BOT_SOURCE, /runtimeMode === 'CANARY'[\s\S]{0,120}claimSync' \|\| action === 'discordInfo'/);
   assert.match(BOT_SOURCE, /guard_must_remain_enabled/);
+  assert.match(BOT_SOURCE, /CANARY_CONFIG_HALT/);
   assert.match(BOT_SOURCE, /DISCORD_CANARY_TASK_ID/);
   assert.match(BOT_SOURCE, /DISCORD_CANARY_CHANNEL_ID/);
   assert.match(BOT_SOURCE, /if \(runtimeMode !== 'CANARY'\) return;/);
