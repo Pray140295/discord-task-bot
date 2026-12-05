@@ -46,6 +46,17 @@ console.log('DISCORD_DIAGNOSTIC_READ_ONLY', { enabled: diagnosticReadOnly });
 const canaryConfig = (() => {
   const mode = String(process.env.DISCORD_RUNTIME_MODE || '').trim().toUpperCase();
   if (!mode || mode === 'OBSERVER') return { mode: 'OBSERVER' };
+  if (mode === 'INTERACTIVE') {
+    // M3: automatic notification (same watermark pipeline as NOTIFY) PLUS interactive buttons.
+    // The diagnostic guard must stay enabled: no unrestricted guard=false runtime is reachable.
+    if (!/^\d{15,22}$/.test(String(cfg.newChannel || '').trim())) { console.error('M3_CONFIG_INVALID', { reason: 'invalid_notification_channel' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+    if (!diagnosticReadOnly) { console.error('M3_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
+    const rawSince = String(process.env.DISCORD_NOTIFY_INITIAL_SINCE || '').trim();
+    let since = null;
+    if (/^TASK-[0-9]{12}-[0-9A-Fa-f]{8}$/.test(rawSince)) since = parseTaskCreatedMs(rawSince);
+    else if (/^\d{13}$/.test(rawSince)) since = parseInt(rawSince, 10);
+    return { mode: 'INTERACTIVE', initialSince: since };
+  }
   if (mode === 'NOTIFY') {
     // M2: automatic notification for post-watermark tasks ONLY. Watermark = creation timestamp
     // parsed from the immutable Request ID (TASK-<yyMMddHHmmss>-<hex>, ICT clock) — immune to
@@ -73,6 +84,8 @@ const canaryChannelId = canaryConfig.channelId || null;
 // Review finding #1 fix: when canary was EXPLICITLY requested but the config is invalid, the pre-existing
 // guard=false full-sync path must NOT boot (halt instead) — default OBSERVER (no RUNTIME_MODE) is untouched.
 const canaryRequestedInvalid = canaryConfig.requestedInvalid === true;
+// M3: interactions are permitted ONLY in INTERACTIVE mode, and never with the guard disabled.
+const interactionsAllowed = runtimeMode === 'INTERACTIVE';
 const notifyInitialSince = canaryConfig.initialSince !== undefined ? canaryConfig.initialSince : null;
 // G1 root-cause companion: parse the creation clock embedded in the canonical Request ID
 // (TASK-<yyMMddHHmmss>-<8 hex>, Asia/Ho_Chi_Minh per makeUniqueRequestId). Deterministic + immutable.
@@ -147,8 +160,10 @@ async function api(action, data = {}) {
     && idOf(data && data.requestId).toUpperCase() === canaryTaskId;
   // M2 NOTIFY allowance: claimSync/discordInfo only for rows the watermark pipeline surfaces
   // (server-side claimSync fence remains the eligibility boundary).
-  const notifyFinalize = runtimeMode === 'NOTIFY' && (action === 'claimSync' || action === 'discordInfo');
-  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action) && !canaryFinalize && !notifyFinalize) {
+  const notifyFinalize = (runtimeMode === 'NOTIFY' || runtimeMode === 'INTERACTIVE') && (action === 'claimSync' || action === 'discordInfo');
+  // M3: the only mutating actions unlocked by INTERACTIVE are the two the buttons use.
+  const interactiveWrite = runtimeMode === 'INTERACTIVE' && (action === 'assign' || action === 'status');
+  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action) && !canaryFinalize && !notifyFinalize && !interactiveWrite) {
     throw new Error(`DIAGNOSTIC_READ_ONLY: write action blocked (${action})`);
   }
   const res = await axios.post(cfg.url, { ...data, action, apiToken: cfg.token }, {
@@ -224,6 +239,22 @@ function statusRows(reqId) {
     row.addComponents(new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style));
   }
   return [row];
+}
+function suggestRow(reqId) {
+  const customId=`suggest:${reqId}`;
+  if (customId.length > 100) return [];
+  return [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(customId).setLabel('💡 Gợi ý Designer').setStyle(ButtonStyle.Secondary))];
+}
+function taskActionRows(designers, reqId) {
+  // Discord caps a message at 5 action rows; reserve one for the read-only suggestion.
+  try {
+    const rows=assignRows(designers);
+    if (rows.length < 5) return [...rows, ...suggestRow(reqId)];
+    return rows;
+  } catch(err) {
+    console.warn('M3_COMPONENTS_DEGRADED:', err.message);
+    return suggestRow(reqId);
+  }
 }
 function embeddedRequestId(msg) {
   const field = msg.embeds?.[0]?.fields?.find(f => f.name === 'Request ID');
@@ -317,8 +348,8 @@ function startPolling() {
     loop().catch(err=>console.error('CANARY_POLL_LOOP_ERROR:',err));
     return;
   }
-  if (runtimeMode === 'NOTIFY') {
-    // M2: watermark-based new-task loop; backlog rows are never consumed.
+  if (runtimeMode === 'NOTIFY' || runtimeMode === 'INTERACTIVE') {
+    // M2/M3: watermark-based new-task loop; backlog rows are never consumed.
     const loop=async()=>{ await notifyPoll(); setTimeout(loop,15000); };
     loop().catch(err=>console.error('M2_POLL_LOOP_ERROR:',err));
     return;
@@ -406,7 +437,7 @@ async function notifyBootstrap(channel) {
   console.error('M2_WATERMARK_REQUIRED: no parseable announcement history and no DISCORD_NOTIFY_INITIAL_SINCE; refusing to start (backlog protection)');
 }
 async function notifyPoll() {
-  if (runtimeMode !== 'NOTIFY') return;
+  if (runtimeMode !== 'NOTIFY' && runtimeMode !== 'INTERACTIVE') return;
   if (polling) return;
   polling = true;
   try {
@@ -456,7 +487,14 @@ async function notifyPoll() {
         const claim = await api('claimSync', { requestId });
         console.log('M2_CLAIM_RESULT', { requestId, claimed: Boolean(claim.claimed), reason: claim.reason || null });
         if (!claim.claimed) { notifyWatermarkSince = Math.max(notifyWatermarkSince, ts); continue; }
-        const msg = await channel.send({ embeds: [createTaskEmbed(task, '📋 TASK MỚI')], allowedMentions: { parse: [] } });
+        // M3: interactive buttons only in INTERACTIVE mode — NOTIFY output stays byte-identical.
+        // M3: the components key is only present in INTERACTIVE mode, so the NOTIFY payload stays identical.
+        const payload = { embeds: [createTaskEmbed(task, '📋 TASK MỚI')], allowedMentions: { parse: [] } };
+        if (runtimeMode === 'INTERACTIVE') {
+          try { payload.components = taskActionRows(await getDesigners(), requestId); }
+          catch (err) { console.warn('M3_COMPONENTS_SKIPPED:', err.message); }
+        }
+        const msg = await channel.send(payload);
         console.log('M2_SEND_RESULT', { requestId, messageId: msg.id });
         const persist = await api('discordInfo', { requestId, messageId: msg.id, channelId: channel.id, messageUrl: msg.url });
         console.log('M2_PERSIST_RESULT', { requestId, changed: Boolean(persist.changed), messageId: msg.id });
@@ -478,7 +516,7 @@ async function hasManagerRole(interaction) {
   } catch(err) { console.error('Role lookup failed:',err.message); return false; }
 }
 async function ensureDesignerNotification(designer,requestId) {
-  if (diagnosticReadOnly) throw new Error('DIAGNOSTIC_READ_ONLY: designer notification blocked');
+  if (diagnosticReadOnly && !interactionsAllowed) throw new Error('DIAGNOSTIC_READ_ONLY: designer notification blocked');
   const list=await getDesigners(true);
   const d=list.find(x=>x.name.normalize('NFC').toUpperCase() === designer.normalize('NFC').toUpperCase());
   if (!d || !/^\d{15,22}$/.test(String(d.channelId||''))) throw new Error('Missing designer CHANNEL ID in SETTINGS column E');
@@ -492,7 +530,7 @@ async function ensureDesignerNotification(designer,requestId) {
   return true;
 }
 async function notifyChannel(channelId,text) {
-  if (diagnosticReadOnly) throw new Error('DIAGNOSTIC_READ_ONLY: channel notification blocked');
+  if (diagnosticReadOnly && !interactionsAllowed) throw new Error('DIAGNOSTIC_READ_ONLY: channel notification blocked');
   const channel=await client.channels.fetch(channelId);
   if (!channel || typeof channel.send !== 'function') throw new Error('Notification channel inaccessible');
   await channel.send({content:text,allowedMentions:{parse:[]}});
@@ -502,7 +540,7 @@ client.on('messageCreate',async message=>{
   if (message.author.bot) return;
   const command = message.content.trim().split(/\s+/);
   if (!['!checkdup','!cleandup','!notify','!reconcile'].includes(command[0])) return;
-  if (diagnosticReadOnly) {
+  if (diagnosticReadOnly && !interactionsAllowed) {
     console.log('DIAGNOSTIC_READ_ONLY: command blocked', command[0]);
     return;
   }
@@ -535,20 +573,32 @@ client.on('interactionCreate',async interaction=>{
   const customId=interaction.customId;
   const isAssign=customId.startsWith('assign_');
   const isStatus=customId.startsWith('status:') || customId.startsWith('status_');
-  if (!isAssign && !isStatus) return;
-  if (diagnosticReadOnly) {
-    console.log('DIAGNOSTIC_READ_ONLY: interaction blocked', customId);
+  const isSuggest=customId.startsWith('suggest:');
+  if (!isAssign && !isStatus && !isSuggest) return;
+  if (!interactionsAllowed) {
+    console.log('INTERACTIONS_DISABLED', { mode: runtimeMode, customId });
     return;
   }
   try {
     await interaction.deferReply({ephemeral:true}); // acknowledge within 3 seconds
     const manager=await hasManagerRole(interaction);
+    if (isSuggest) {
+      // M3.01 read-only recommendation (Protected Core workload engine). Never assigns.
+      const reqId=customId.slice('suggest:'.length).trim();
+      if (!reqId) throw new Error('Request ID missing from suggestion button');
+      const sug=await api('suggest',{taskId:reqId});
+      const cands=Array.isArray(sug.candidates)?sug.candidates:[];
+      if (!cands.length) return interaction.editReply(`💡 Không có ứng viên an toàn cho ${reqId}.\n${sug.status||'NO_SUGGESTION'}${sug.reason?' — '+short(sug.reason,300):''}`);
+      const lines=cands.slice(0,5).map((c,i)=>`#${i+1} **${c.designer}** — tải dự kiến ${c.projectedUtilizationPct}%${c.deadlineFeasible===false?' ⚠️ không kịp deadline':''}`);
+      const rej=(sug.rejected||[]).slice(0,3).map(r=>`• ${r.designer}: ${short(r.reason,120)}`);
+      return interaction.editReply(`💡 Gợi ý cho ${reqId} (chỉ đọc — không tự phân công):\n${lines.join('\n')}${rej.length?'\n\nBị loại:\n'+rej.join('\n'):''}`);
+    }
     if (isAssign) {
       if (!manager) return interaction.editReply('❌ Chỉ Manager được phân công task.');
       const designer=customId.slice('assign_'.length).trim().normalize('NFC');
       const reqId=embeddedRequestId(interaction.message);
       if (!reqId) throw new Error('Request ID missing from source message');
-      const result=await api('assign',{requestId:reqId,designer});
+      const result=await api('assign',{requestId:reqId,designer,actorDiscordId:interaction.user.id,actorIsManager:manager});
       let note='';
       try { await ensureDesignerNotification(result.designer,reqId); }
       catch(err) { note=`\n⚠️ Task đã assign nhưng chưa thông báo cho Designer: ${short(err.message,250)}. Hãy kiểm tra SETTINGS và thực hiện lại.`; }
@@ -578,7 +628,7 @@ client.on('interactionCreate',async interaction=>{
     } else if (!manager && !owner) {
       return interaction.editReply('❌ Chỉ designer được giao hoặc Manager mới có thể cập nhật task. Kiểm tra SETTINGS cột C.');
     }
-    const result=await api('status',{requestId:reqId,status});
+    const result=await api('status',{requestId:reqId,status,actorDiscordId:interaction.user.id,actorIsManager:manager});
     let warning='';
     if (result.changed && status === 'Review') {
       try {await notifyChannel(cfg.reviewChannel,`👀 Task chờ review: ${reqId}`);} catch(err){warning=` ⚠️ Không gửi được thông báo Review: ${short(err.message,150)}`;}
@@ -601,6 +651,11 @@ client.once("clientReady", async () => {
   console.log('Logged in:',client.user.tag);
   if (runtimeMode === 'CANARY') {
     console.log('CANARY_GATE_ACTIVE: single-task canary polling enabled', { taskId: canaryTaskId, channelId: canaryChannelId });
+    startPolling();
+    return;
+  }
+  if (runtimeMode === 'INTERACTIVE') {
+    console.log('M3_GATE_ACTIVE: interactive workflow + new-task notification enabled', { channel: cfg.newChannel });
     startPolling();
     return;
   }
