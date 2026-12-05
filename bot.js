@@ -298,15 +298,21 @@ function startPolling() {
 }
 // G1 canary poll: exactly one allowlisted Task ID, one approved destination channel.
 // Reuses the reconcile-before-send discipline and server-side claimSync fencing of the sync path.
+// G1 root cause fix (2026-12-05): the unsynced batch caps at ~100 rows in row order (DiscordAPI.js
+// getUnsyncedTasks anti-starvation slice) and excluded Master row 533 behind a 6-week unsynced backlog.
+// The canary therefore fetches its single task directly via the existing read action `task`
+// (getTaskById) — Apps Script remains untouched; claimSync still enforces server-side eligibility.
 async function canaryPoll() {
   if (runtimeMode !== 'CANARY') return;
   if (polling) return;
   polling=true;
   try {
-    const tasks=await api('unsynced');
-    if (!Array.isArray(tasks)) throw new Error('unsynced returned non-array');
-    const task=tasks.find(t => idOf(t && t.requestId).toUpperCase() === canaryTaskId);
-    if (!task) return; // canary not present: not created yet, or already SYNCED server-side
+    console.log('CANARY_POLL_STARTED', { taskId: canaryTaskId });
+    const task=await api('task',{requestId:canaryTaskId});
+    if (!task || !task.requestId) { console.log('CANARY_TASK_MATCH', { found:false }); return; }
+    const state=String(task.syncStatus || '').toUpperCase();
+    console.log('CANARY_TASK_MATCH', { found:true, syncStatus: state || 'EMPTY', hasMessageId: Boolean(task.messageId) });
+    if (state === 'SYNCED') { console.log('CANARY_ALREADY_SYNCED', { taskId: canaryTaskId }); return; }
     if (processing.has(canaryTaskId)) return;
     processing.add(canaryTaskId);
     try {
@@ -319,20 +325,23 @@ async function canaryPoll() {
         try { existing=await channel.messages.fetch(String(task.messageId)); } catch (_) {}
       }
       if (existing) {
+        console.log('CANARY_PERSIST_RESULT', { path:'reconcile-scan', messageId: existing.id });
         await api('discordInfo',{requestId:canaryTaskId,messageId:existing.id,channelId:existing.channel.id,messageUrl:existing.url});
         return; // already posted; never resend
       }
-      const state=String(task.syncStatus || '').toUpperCase();
       if (state === 'POSTING' || state === 'RECONCILE_REQUIRED' || task.messageId) {
         if (!warnings.has(canaryTaskId)) console.error(`CANARY_RECONCILE_MANUALLY: ${canaryTaskId} in state ${state || 'HAS_MESSAGE_ID'}; not automatically reposting`);
         warnings.add(canaryTaskId);
         return;
       }
       const claim=await api('claimSync',{requestId:canaryTaskId});
+      console.log('CANARY_CLAIM_RESULT', { claimed: Boolean(claim.claimed), reason: claim.reason || null });
       if (!claim.claimed) return; // ALREADY_SENT / NEEDS_RECONCILIATION / BUSY — never resend
       // If send fails after claim, POSTING remains and the canary reconciles instead of reposting.
       const msg=await channel.send({embeds:[createTaskEmbed(task,'🧪 [DISCORD-CANARY] TASK MỚI')],allowedMentions:{parse:[]}});
-      await api('discordInfo',{requestId:canaryTaskId,messageId:msg.id,channelId:channel.id,messageUrl:msg.url});
+      console.log('CANARY_SEND_RESULT', { messageId: msg.id });
+      const persist=await api('discordInfo',{requestId:canaryTaskId,messageId:msg.id,channelId:channel.id,messageUrl:msg.url});
+      console.log('CANARY_PERSIST_RESULT', { changed: Boolean(persist.changed), messageId: msg.id });
       console.log('CANARY_SYNCED:',canaryTaskId,msg.id);
     } catch(err) { console.error('CANARY_SYNC_ERROR:',canaryTaskId,err.message); }
     finally { processing.delete(canaryTaskId); }

@@ -182,7 +182,7 @@ test('12b. observer with guard lifted still uses the original full sync path (pr
     channels: { [CANARY_CHANNEL]: canary, 'new-channel': newCh },
     env: { DISCORD_DIAGNOSTIC_READ_ONLY: 'false' },
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)]; // poll() (full sync path) still consumes the batch
       if (body.action === 'designers') return [{ name: 'DESIGNER', discordUserId: '111', channelId: '222' }];
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true, changed: true };
@@ -199,7 +199,7 @@ test('1. missing canary task id -> fail-closed observer, zero sends and zero cla
   const bot = loadBot({
     channels: { [CANARY_CHANNEL]: canary },
     env: { DISCORD_RUNTIME_MODE: 'CANARY', DISCORD_CANARY_CHANNEL_ID: CANARY_CHANNEL },
-    apiHandler: body => { if (body.action === 'unsynced') return [makeTask(CANARY_TASK)]; }
+    apiHandler: body => { if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK); }
   });
   await bot.canaryPoll();
   bot.startPolling();
@@ -239,7 +239,7 @@ test('5. canary channel missing/inaccessible -> zero sends, zero claims, error r
   const bot = loadBot({
     channels: {}, // destination not resolvable
     env: CANARY_ENV,
-    apiHandler: body => { if (body.action === 'unsynced') return [makeTask(CANARY_TASK)]; }
+    apiHandler: body => { if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK); }
   });
   await bot.canaryPoll();
   assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 0);
@@ -257,13 +257,13 @@ test('5b. invalid canary channel id format -> fail-closed observer', async () =>
 });
 
 // ---------- §4.3/§4.4/§4.6 Only the allowlisted task, approved channel only ----------
-test('3+4+6. multiple candidates: only canary claimed/sent, approved channel only, others untouched', async () => {
+test('3+4+6. direct task fetch: single claim/send/finalize on the approved channel', async () => {
   const canary = makeChannel(CANARY_CHANNEL);
   const bot = loadBot({
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(OTHER_TASK_1), makeTask(CANARY_TASK), makeTask(OTHER_TASK_2)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true, changed: true };
     }
@@ -278,9 +278,31 @@ test('3+4+6. multiple candidates: only canary claimed/sent, approved channel onl
   assert.equal(canary.sent, 1);
   assert.deepEqual(bot.channelFetchCalls, [CANARY_CHANNEL]); // approved channel only
   assert.ok(getLogs(bot).some(m => m.includes('CANARY_SYNCED')));
-  // non-canary tasks were never mentioned in any write
-  assert.ok(!bot.axiosCalls.some(c => c.requestId === OTHER_TASK_1 || c.requestId === OTHER_TASK_2));
-  // embed is clearly labelled canary and has no interactive buttons
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_TASK_MATCH') && m.includes('"found":true')));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_CLAIM_RESULT') && m.includes('"claimed":true')));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_SEND_RESULT')));
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_PERSIST_RESULT')));
+});
+
+test('G1-RC. unsynced batch excludes the canary task (root cause 2026-12-05) -> direct task fetch still processes it', async () => {
+  const canary = makeChannel(CANARY_CHANNEL);
+  const bot = loadBot({
+    channels: { [CANARY_CHANNEL]: canary },
+    env: CANARY_ENV,
+    apiHandler: body => {
+      // Emulates production: >100 older unsynced rows fill the row-ordered unsynced batch,
+      // so the canary task (row 533) is absent from it — yet the `task` action still resolves it.
+      if (body.action === 'unsynced') {
+        return Array.from({ length: 101 }, (_, i) => makeTask('TASK-000000000000-' + String(i).padStart(8, '0')));
+      }
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true, changed: true };
+    }
+  });
+  await bot.canaryPoll();
+  assert.equal(canary.sent, 1);
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 1);
   assert.ok(getLogs(bot).some(m => m.includes('CANARY_SYNCED')));
 });
 
@@ -291,7 +313,7 @@ test('3b. canary embed carries the canary title and no components (no status/ass
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') { sentPayload = null; return { success: true, claimed: true }; }
       if (body.action === 'discordInfo') return { success: true };
     }
@@ -325,7 +347,7 @@ test('7. claimSync business failure -> no send, no false success', async () => {
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') return { success: false, code: 'BUSY', message: 'Another operation is running, retry' };
     }
   });
@@ -341,7 +363,7 @@ test('7b. discordInfo business failure after send -> error surfaced, not treated
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: false, code: 'SERVER_ERROR', message: 'Request could not be processed' };
     }
@@ -359,11 +381,11 @@ test('8. repeated polling after send -> no duplicate embed (reconcile by scan)',
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') {
+      if (body.action === 'task' && body.requestId === CANARY_TASK) {
         pollN += 1;
         // cycle 1: fresh task; cycle 2+: server has the message persisted (POSTING + messageId would be absent
         // here since finalize succeeded -> SYNCED; emulate reconcile-after-send with messageId for scan path)
-        return pollN === 1 ? [makeTask(CANARY_TASK)] : [makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: 'sent-1' })];
+        return pollN === 1 ? makeTask(CANARY_TASK) : makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: 'sent-1' });
       }
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true };
@@ -377,17 +399,18 @@ test('8. repeated polling after send -> no duplicate embed (reconcile by scan)',
   assert.ok(finalizeCalls >= 2); // idempotent re-finalize via scan, never a resend
 });
 
-test('9. restart with persisted SYNCED state -> task absent from unsynced -> zero sends', async () => {
+test('9. restart with persisted SYNCED state -> CANARY_ALREADY_SYNCED, zero sends', async () => {
   const canary = makeChannel(CANARY_CHANNEL);
   const bot = loadBot({
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
-    apiHandler: body => { if (body.action === 'unsynced') return []; } // server-side SYNCED filter
+    apiHandler: body => { if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK, { syncStatus: 'SYNCED', messageId: 'sent-1' }); }
   });
   await bot.canaryPoll();
   bot.startPolling();
   assert.equal(canary.sent, 0);
   assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 0);
+  assert.ok(getLogs(bot).some(m => m.includes('CANARY_ALREADY_SYNCED')));
 });
 
 test('9b. task returned as POSTING with messageId -> reconcile only, no resend', async () => {
@@ -396,7 +419,7 @@ test('9b. task returned as POSTING with messageId -> reconcile only, no resend',
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: 'sent-1' })];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: 'sent-1' });
       if (body.action === 'discordInfo') return { success: true };
     }
   });
@@ -413,7 +436,7 @@ test('9c. claimSync NEEDS_RECONCILIATION -> no send', async () => {
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') return { success: true, claimed: false, reason: 'NEEDS_RECONCILIATION' };
     }
   });
@@ -429,7 +452,7 @@ test('10. send succeeded but markSynced failed -> next poll reconciles by scan, 
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)]; // messageId stays empty (finalize failed)
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK); // messageId stays empty (finalize failed)
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') { discordInfoAttempts += 1; throw new Error('ECONNRESET'); }
     }
@@ -452,7 +475,7 @@ test('10b. claim succeeded then send threw -> POSTING frozen, never resent on la
     apiHandler: body => {
       // Server-side truth: after a successful claimSync the row is durably POSTING, so later
       // unsynced responses carry syncStatus:'POSTING' with no messageId (finalize never ran).
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: claimCalls > 0 ? 'POSTING' : '' })];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK, { syncStatus: claimCalls > 0 ? 'POSTING' : '' });
       if (body.action === 'claimSync') { claimCalls += 1; return { success: true, claimed: true }; }
     }
   });
@@ -476,7 +499,7 @@ test('11. startup and all cycles never delete Discord messages', async () => {
     channels: { [CANARY_CHANNEL]: canary, 'new-channel': newCh },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK)];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK);
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true };
     }
@@ -491,7 +514,7 @@ test('11. startup and all cycles never delete Discord messages', async () => {
 test('11b. canary startup logs the gate and starts only the canary loop', async () => {
   const bot = loadBot({
     env: CANARY_ENV,
-    apiHandler: body => { if (body.action === 'unsynced') return []; }
+    apiHandler: body => { if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK, { syncStatus: 'SYNCED', messageId: 'sent-1' }); }
   });
   await bot.handlers.clientReady();
   await new Promise(r => setImmediate(r)); // let the first canary cycle finish scheduling the loop timer
@@ -554,7 +577,7 @@ test('R3. messageId persisted but unfetchable -> freeze via messageId term, no r
     channels: { [CANARY_CHANNEL]: canary },
     env: CANARY_ENV,
     apiHandler: body => {
-      if (body.action === 'unsynced') return [makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: '9999999999999' })];
+      if (body.action === 'task' && body.requestId === CANARY_TASK) return makeTask(CANARY_TASK, { syncStatus: 'POSTING', messageId: '9999999999999' });
       if (body.action === 'claimSync') return { success: true, claimed: true };
     }
   });
