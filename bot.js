@@ -32,6 +32,32 @@ const diagnosticReadOnly = (() => {
   return String(value).trim().toLowerCase() !== 'false';
 })();
 console.log('DISCORD_DIAGNOSTIC_READ_ONLY', { enabled: diagnosticReadOnly });
+// G1 CANARY GATE (canary/g1-task-gate, based on 105473c) — bounded one-task canary notification.
+// Fail-closed contract:
+//  - DISCORD_RUNTIME_MODE absent/empty/unknown -> OBSERVER (guard unchanged, zero behavior delta vs 105473c).
+//  - CANARY requires DISCORD_CANARY_TASK_ID (canonical TASK-<12 digits>-<8 hex>) and
+//    DISCORD_CANARY_CHANNEL_ID (Discord snowflake, 15-22 digits). Anything invalid -> OBSERVER + CANARY_CONFIG_INVALID.
+//  - The guard DISCORD_DIAGNOSTIC_READ_ONLY must remain enabled (never set to false) to arm the canary;
+//    canary lifts the guard ONLY for claimSync/discordInfo on the exact canary Task ID.
+//  - Canary scope: one task, one approved destination channel, notification embed only (no buttons).
+//    No duplicate cleanup, no message deletion, no designer notification, no status/assign
+//    interactions, no non-canary claims or SYNC_STATUS changes. Unrestricted mode (guard=false)
+//    pre-exists in this codebase and remains accessible only by explicitly disabling the guard.
+const canaryConfig = (() => {
+  const mode = String(process.env.DISCORD_RUNTIME_MODE || '').trim().toUpperCase();
+  if (!mode || mode === 'OBSERVER') return { mode: 'OBSERVER' };
+  if (mode !== 'CANARY') { console.error('CANARY_CONFIG_INVALID', { reason: 'unknown_runtime_mode', mode }); return { mode: 'OBSERVER' }; }
+  const taskId = String(process.env.DISCORD_CANARY_TASK_ID || '').trim().toUpperCase();
+  const channelId = String(process.env.DISCORD_CANARY_CHANNEL_ID || '').trim();
+  if (!/^TASK-[0-9]{12}-[0-9A-F]{8}$/.test(taskId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_task_id' }); return { mode: 'OBSERVER' }; }
+  if (!/^\d{15,22}$/.test(channelId)) { console.error('CANARY_CONFIG_INVALID', { reason: 'invalid_canary_channel_id' }); return { mode: 'OBSERVER' }; }
+  if (!diagnosticReadOnly) { console.error('CANARY_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER' }; }
+  return { mode: 'CANARY', taskId, channelId };
+})();
+const runtimeMode = canaryConfig.mode;
+const canaryTaskId = canaryConfig.taskId || null;
+const canaryChannelId = canaryConfig.channelId || null;
+console.log('DISCORD_RUNTIME_MODE', { mode: runtimeMode, canaryTaskId, canaryChannelId: canaryChannelId || null });
 const client = new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent],rest:{retries:0, rejectOnRateLimit:(d)=>Boolean(d)&&d.route==='/gateway/bot', invalidRequestWarningInterval:100, timeout:15e3, offset:50, globalRequestsPerSecond:50}});
 // DIAG-06E-P2c-R13 PATCH B - bounded gateway 429 + safe observability.
 // No extra requests, no credential logging, no auto re-login, no process exit on 429.
@@ -79,7 +105,7 @@ client.rest.on('invalidRequestWarning', info => {
 });
 const app = express();
 app.get('/', (_req,res) => res.send('Bot Online'));
-app.get('/ping', (_req,res) => res.status(200).json({ ready: client.isReady(), guardEnabled: diagnosticReadOnly, loginStopped }));
+app.get('/ping', (_req,res) => res.status(200).json({ ready: client.isReady(), guardEnabled: diagnosticReadOnly, loginStopped, runtimeMode }));
 app.listen(Number(process.env.PORT) || 3000, () => console.log('Health server ready'));
 
 function apiProblem(action, data) {
@@ -87,7 +113,11 @@ function apiProblem(action, data) {
   throw new Error(`${action}: ${msg}`);
 }
 async function api(action, data = {}) {
-  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action)) {
+  // Canary allowance: claimSync/discordInfo ONLY for the exact canary Task ID (fail-closed for everything else).
+  const canaryFinalize = runtimeMode === 'CANARY'
+    && (action === 'claimSync' || action === 'discordInfo')
+    && idOf(data && data.requestId).toUpperCase() === canaryTaskId;
+  if (diagnosticReadOnly && DIAGNOSTIC_WRITE_ACTIONS.has(action) && !canaryFinalize) {
     throw new Error(`DIAGNOSTIC_READ_ONLY: write action blocked (${action})`);
   }
   const res = await axios.post(cfg.url, { ...data, action, apiToken: cfg.token }, {
@@ -250,12 +280,61 @@ async function poll() {
   finally { polling=false; }
 }
 function startPolling() {
+  if (runtimeMode === 'CANARY') {
+    // G1 canary: bounded single-task loop; the guarded observer/full-sync loops stay unreachable.
+    const loop=async()=>{ await canaryPoll(); setTimeout(loop,15000); };
+    loop().catch(err=>console.error('CANARY_POLL_LOOP_ERROR:',err));
+    return;
+  }
   if (diagnosticReadOnly) {
     console.log('DIAGNOSTIC_READ_ONLY: polling loop not started');
     return;
   }
   const loop=async()=>{ await poll(); setTimeout(loop,15000); };
   loop().catch(err=>console.error('POLL LOOP ERROR:',err));
+}
+// G1 canary poll: exactly one allowlisted Task ID, one approved destination channel.
+// Reuses the reconcile-before-send discipline and server-side claimSync fencing of the sync path.
+async function canaryPoll() {
+  if (runtimeMode !== 'CANARY') return;
+  if (polling) return;
+  polling=true;
+  try {
+    const tasks=await api('unsynced');
+    if (!Array.isArray(tasks)) throw new Error('unsynced returned non-array');
+    const task=tasks.find(t => idOf(t && t.requestId).toUpperCase() === canaryTaskId);
+    if (!task) return; // canary not present: not created yet, or already SYNCED server-side
+    if (processing.has(canaryTaskId)) return;
+    processing.add(canaryTaskId);
+    try {
+      const channel=await client.channels.fetch(canaryChannelId);
+      if (!channel || typeof channel.send !== 'function' || !channel.messages) throw new Error('Canary destination channel is not a sendable text channel');
+      // Reconcile before send: scan the approved channel, then the persisted Message ID.
+      const scan = await scanRecentTasks(channel,300);
+      let existing=scan.found.get(canaryTaskId);
+      if (task.messageId && !existing) {
+        try { existing=await channel.messages.fetch(String(task.messageId)); } catch (_) {}
+      }
+      if (existing) {
+        await api('discordInfo',{requestId:canaryTaskId,messageId:existing.id,channelId:existing.channel.id,messageUrl:existing.url});
+        return; // already posted; never resend
+      }
+      const state=String(task.syncStatus || '').toUpperCase();
+      if (state === 'POSTING' || state === 'RECONCILE_REQUIRED' || task.messageId) {
+        if (!warnings.has(canaryTaskId)) console.error(`CANARY_RECONCILE_MANUALLY: ${canaryTaskId} in state ${state || 'HAS_MESSAGE_ID'}; not automatically reposting`);
+        warnings.add(canaryTaskId);
+        return;
+      }
+      const claim=await api('claimSync',{requestId:canaryTaskId});
+      if (!claim.claimed) return; // ALREADY_SENT / NEEDS_RECONCILIATION / BUSY — never resend
+      // If send fails after claim, POSTING remains and the canary reconciles instead of reposting.
+      const msg=await channel.send({embeds:[createTaskEmbed(task,'🧪 [DISCORD-CANARY] TASK MỚI')],allowedMentions:{parse:[]}});
+      await api('discordInfo',{requestId:canaryTaskId,messageId:msg.id,channelId:channel.id,messageUrl:msg.url});
+      console.log('CANARY_SYNCED:',canaryTaskId,msg.id);
+    } catch(err) { console.error('CANARY_SYNC_ERROR:',canaryTaskId,err.message); }
+    finally { processing.delete(canaryTaskId); }
+  } catch(err) { console.error('CANARY_POLL_ERROR:',err.message); }
+  finally { polling=false; }
 }
 async function hasManagerRole(interaction) {
   if (!interaction.inGuild()) return false;
@@ -386,6 +465,11 @@ client.on('interactionCreate',async interaction=>{
 });
 client.once("clientReady", async () => {
   console.log('Logged in:',client.user.tag);
+  if (runtimeMode === 'CANARY') {
+    console.log('CANARY_GATE_ACTIVE: single-task canary polling enabled', { taskId: canaryTaskId, channelId: canaryChannelId });
+    startPolling();
+    return;
+  }
   if (diagnosticReadOnly) {
     console.log('DISCORD_DIAGNOSTIC_READ_ONLY_ACTIVE: duplicate audit and polling disabled');
     return;
