@@ -64,7 +64,15 @@ function build(rows, opts = {}) {
     writeLog: () => {},
     notifyZaloReview_: () => false,
     getNextRoundText: r => (r === 'R1' ? 'R2' : 'R1'),
-    V162_emitEffortTransition_: (taskId, designer, status, asOf) => { state.emitterCalls.push({ taskId, designer, status, asOf }); return { ok: true }; },
+    Utilities: { sleep() {} },
+    V162_emitEffortTransition_: (taskId, designer, status, asOf) => {
+      state.emitterCalls.push({ taskId, designer, status, asOf });
+      if (opts.emitter) return opts.emitter(state.emitterCalls);
+      return {
+        ok: true,
+        sessions: [{ sessionId: taskId + '-S' + state.emitterCalls.length, status: (status === 'Doing' || status === 'Revision') ? 'OPEN' : 'CLOSED', workingHours: 0 }]
+      };
+    },
     V16_callCore_: (action, payload) => {
       state.coreCalls.push({ action, payload });
       if (opts.coreThrows) throw new Error('V16_CORE_UNREACHABLE');
@@ -81,7 +89,7 @@ function build(rows, opts = {}) {
 }
 
 // ---------- Effort junction ----------
-test('M3 effort junction: Doing opens a session via the canonical emitter (exactly once)', () => {
+test('M3 effort junction: Doing opens a session via the canonical emitter (exactly once) + effortSummary evidence', () => {
   const rows = [makeRow(TASK, 'NANCY', 'Assigned')];
   const t = build(rows);
   const res = t.call({ action: 'status', requestId: TASK, status: 'Doing', actorDiscordId: NANCY, actorIsManager: false });
@@ -90,6 +98,11 @@ test('M3 effort junction: Doing opens a session via the canonical emitter (exact
   assert.equal(t.state.emitterCalls.length, 1);
   assert.deepEqual({ ...t.state.emitterCalls[0] }, { taskId: TASK, designer: 'NANCY', status: 'Doing', asOf: t.state.emitterCalls[0].asOf });
   assert.equal(typeof t.state.emitterCalls[0].asOf, 'number');
+  // Check A: per-transition canonical session evidence surfaced to the caller
+  assert.equal(res.effortSummary.ok, true);
+  assert.equal(res.effortSummary.sessions.length, 1);
+  assert.equal(res.effortSummary.sessions[0].sessionId, TASK + '-S1');
+  assert.equal(res.effortSummary.sessions[0].status, 'OPEN');
 });
 
 test('M3 effort junction: Review closes the session; Revision bumps the round and still emits', () => {
@@ -125,6 +138,52 @@ test('M3 effort junction: invalid transition emits nothing (no partial session)'
   assert.equal(res.code, 'INVALID_TRANSITION');
   assert.equal(t.state.emitterCalls.length, 0);
   assert.equal(t.state.writes.length, 0);
+});
+
+test('M3 Check A: transient emitter failure -> bounded retry recovers, session recorded, no warning', () => {
+  const rows = [makeRow(TASK, 'NANCY', 'Assigned')];
+  const t = build(rows, { emitter: calls => {
+    if (calls.length === 1) throw new Error('ECONNRESET (injected transient)');
+    return { ok: true, sessions: [{ sessionId: TASK + '-S1', status: 'OPEN', workingHours: 0 }] };
+  } });
+  const res = t.call({ action: 'status', requestId: TASK, status: 'Doing', actorDiscordId: NANCY, actorIsManager: false });
+  assert.equal(res.changed, true);
+  assert.equal(t.state.emitterCalls.length, 2, 'first attempt + one bounded retry');
+  assert.equal(res.effortSummary.ok, true);
+  assert.equal(res.effortSummary.sessions[0].sessionId, TASK + '-S1');
+  assert.equal(res.warning, undefined);
+});
+
+test('M3 Check A: persistent emitter failure -> status still committed, failure NEVER silent', () => {
+  const rows = [makeRow(TASK, 'NANCY', 'Assigned')];
+  const t = build(rows, { emitter: () => { throw new Error('CORE DOWN (injected persistent)'); } });
+  const res = t.call({ action: 'status', requestId: TASK, status: 'Doing', actorDiscordId: NANCY, actorIsManager: false });
+  assert.equal(res.changed, true, 'business write stands (canonical fail-safe ordering)');
+  assert.equal(t.state.emitterCalls.length, 2, 'exactly one bounded retry — never a loop');
+  assert.match(res.warning, /EFFORT_TRANSITION_FAILED/);
+  assert.equal(res.effortSummary, undefined);
+});
+
+test('M3 Check A: bridge-style {ok:false} emitter response also retries then warns honestly', () => {
+  const rows = [makeRow(TASK, 'NANCY', 'Assigned')];
+  const t = build(rows, { emitter: () => ({ ok: false, skipped: true, reason: 'BRIDGE_UNAVAILABLE' }) });
+  const res = t.call({ action: 'status', requestId: TASK, status: 'Doing', actorDiscordId: NANCY, actorIsManager: false });
+  assert.equal(res.changed, true);
+  assert.equal(t.state.emitterCalls.length, 2);
+  assert.match(res.warning, /EFFORT_TRANSITION_FAILED/);
+});
+
+test('M3 Check A: committed transition identity is exactly what the emitter receives', () => {
+  const rows = [makeRow(TASK, 'NANCY', 'Review', { round: 'R1' })];
+  const t = build(rows);
+  const res = t.call({ action: 'status', requestId: TASK, status: 'Done', actorDiscordId: NANCY, actorIsManager: true });
+  assert.equal(res.changed, true);
+  const c = t.state.emitterCalls[0];
+  assert.equal(c.taskId, TASK);
+  assert.equal(c.designer, 'NANCY', 'designer read under lock — the committed PIC identity');
+  assert.equal(c.status, 'Done', 'emitted status === result.status (the committed transition)');
+  assert.equal(res.status, c.status);
+  assert.equal(res.round, 'R1', 'round unchanged on Done; junction leaves round logic to canonical code');
 });
 
 // ---------- server-side authorization ----------
@@ -168,10 +227,25 @@ test('M3 auth: malformed actor identity is rejected', () => {
   assert.equal(res.code, 'INVALID_ACTOR');
 });
 
-test('M3 auth: absent actor keeps legacy trusted-token behaviour (backward compatible)', () => {
+test('M3 auth (Check B): absent actor is REJECTED — no legacy trusted-token fallthrough for mutations', () => {
   const t = build([makeRow(TASK, 'NANCY', 'Assigned')]);
   const res = t.call({ action: 'status', requestId: TASK, status: 'Doing' });
-  assert.equal(res.changed, true);
+  assert.equal(res.code, 'INVALID_ACTOR');
+  assert.equal(t.state.emitterCalls.length, 0);
+  assert.equal(t.state.writes.length, 0);
+
+  const noManagerId = build([makeRow(TASK, '', 'New')]);
+  const noId = noManagerId.call({ action: 'assign', requestId: TASK, designer: 'NANCY', actorIsManager: true });
+  assert.equal(noId.code, 'INVALID_ACTOR');
+  assert.equal(noManagerId.state.writes.length, 0);
+});
+
+test('M3 auth (Check B): reads stay actor-free — newTasks/task/designers unaffected', () => {
+  const rows = [makeRow('TASK-261205170000-AAAA0001', '', 'New')];
+  const t = build(rows);
+  assert.equal(Array.isArray(t.call({ action: 'newTasks', since: 0 })), true);
+  assert.equal(t.call({ action: 'task', requestId: TASK }).code, 'TASK_NOT_FOUND');
+  assert.equal(Array.isArray(t.call({ action: 'designers' })), true);
 });
 
 // ---------- read-only suggestion ----------

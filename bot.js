@@ -599,7 +599,7 @@ client.on('interactionCreate',async interaction=>{
       const reqId=embeddedRequestId(interaction.message);
       if (!reqId) throw new Error('Request ID missing from source message');
       const result=await api('assign',{requestId:reqId,designer,actorDiscordId:interaction.user.id,actorIsManager:manager});
-      let note='';
+      let note=result.warning?`\n⚠️ ${short(result.warning,150)}`:'';
       try { await ensureDesignerNotification(result.designer,reqId); }
       catch(err) { note=`\n⚠️ Task đã assign nhưng chưa thông báo cho Designer: ${short(err.message,250)}. Hãy kiểm tra SETTINGS và thực hiện lại.`; }
       try {
@@ -629,7 +629,7 @@ client.on('interactionCreate',async interaction=>{
       return interaction.editReply('❌ Chỉ designer được giao hoặc Manager mới có thể cập nhật task. Kiểm tra SETTINGS cột C.');
     }
     const result=await api('status',{requestId:reqId,status,actorDiscordId:interaction.user.id,actorIsManager:manager});
-    let warning='';
+    let warning=result.warning?` ⚠️ ${short(result.warning,150)}`:'';
     if (result.changed && status === 'Review') {
       try {await notifyChannel(cfg.reviewChannel,`👀 Task chờ review: ${reqId}`);} catch(err){warning=` ⚠️ Không gửi được thông báo Review: ${short(err.message,150)}`;}
     }

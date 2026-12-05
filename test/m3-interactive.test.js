@@ -185,6 +185,22 @@ test('M3 actor: status carries the designer claim and manager=false', async () =
   assert.equal(call.actorIsManager, false);
 });
 
+test('M3 Check A: emitter failure warning surfaces in the user reply — never silent success', async () => {
+  const bot = loadBot({
+    env: { DISCORD_RUNTIME_MODE: 'INTERACTIVE', DISCORD_NOTIFY_INITIAL_SINCE: FLOOR },
+    apiHandler: b => {
+      if (b.action === 'task') return makeTask(TASK, { designer: 'NANCY', status: 'Assigned' });
+      if (b.action === 'designers') return [{ name: 'NANCY', discordUserId: '111111111111111111', channelId: NEW_CHANNEL }];
+      if (b.action === 'status') return { success: true, changed: true, status: 'Doing', warning: 'EFFORT_TRANSITION_FAILED' };
+    }
+  });
+  const { interaction, rec } = fakeInteraction(`status:doing:${TASK}`, { userId: '111111111111111111', manager: false });
+  await bot.handlers.interactionCreate(interaction);
+  assert.match(rec.editReply[0], /Doing/);
+  assert.match(rec.editReply[0], /⚠️/);
+  assert.match(rec.editReply[0], /EFFORT_TRANSITION_FAILED/);
+});
+
 // ---------- suggestion ----------
 test('M3 suggest: button renders candidates ephemerally and never assigns', async () => {
   const bot = loadBot({
