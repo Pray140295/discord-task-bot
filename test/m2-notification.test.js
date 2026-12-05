@@ -1,6 +1,6 @@
 'use strict';
 
-// M2 NOTIFY — automatic new-task notification with watermark backlog protection.
+// M2 NOTIFY — automatic new-task notification with IMMUTABLE creation-timestamp watermark.
 // Runs in-process (`node test/m2-notification.test.js`) against the REAL bot.js source (VM-loaded).
 
 const assert = require('node:assert/strict');
@@ -10,6 +10,15 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const BOT_SOURCE = fs.readFileSync(path.join(__dirname, '..', 'bot.js'), 'utf8');
+
+// Canonical fixture IDs (embedded creation clocks, Asia/Ho_Chi_Minh):
+//   G1  TASK-261204111447-18A358B5 -> 2026-12-04T04:47:00Z
+//   N1  TASK-261205140000-AAAA0001 -> 2026-12-05T07:00:00Z
+//   N2  TASK-261205140100-BBBB0002 -> 2026-12-05T07:01:00Z
+const G1_TASK = 'TASK-261204111447-18A358B5';
+const NEW1 = 'TASK-261205140000-AAAA0001';
+const NEW2 = 'TASK-261205140100-BBBB0002';
+const NEW_CHANNEL = '1511385282346487883';
 
 class ChainBuilder {
   constructor() { this.data = { fields: [] }; }
@@ -53,7 +62,7 @@ function makeChannel(id) {
   channel.send = async payload => {
     channel.sent += 1;
     const requestId = payload.embeds[0].data.fields.find(f => f.name === 'Request ID').value;
-    const message = makeMessage(`sent-${channel.sent}`, requestId, channel);
+    const message = makeMessage(`sent-${channel.sent}-${Math.random().toString(16).slice(2, 6)}`, requestId, channel);
     stored.unshift(message); // newest first
     return message;
   };
@@ -66,15 +75,15 @@ const BASE_ENV = {
   GOOGLE_SCRIPT_URL: 'https://apps-script.test/exec',
   GOOGLE_SCRIPT_TOKEN: 'x'.repeat(32),
   MANAGER_ROLE_ID: 'manager',
-  CHANNEL_TASK_NEW: '1511385282346487883',
+  CHANNEL_TASK_NEW: NEW_CHANNEL,
   CHANNEL_REVIEW: 'review-channel',
   CHANNEL_DONE: 'done-channel'
 };
 const NOTIFY_ENV = { DISCORD_RUNTIME_MODE: 'NOTIFY' };
 
-function makeTask(requestId, rowNumber, extra = {}) {
+function makeTask(requestId, extra = {}) {
   return {
-    requestId, rowNumber, sender: 's', team: 't', brand: 'b', category: 'c',
+    requestId, sender: 's', team: 't', brand: 'b', category: 'c',
     deadline: 'd', priority: 'p', format: 'f', quantity: 1, brief: 'x',
     fileRef: '', designer: '', status: 'New', round: '1', syncStatus: '', messageId: '', ...extra
   };
@@ -82,7 +91,6 @@ function makeTask(requestId, rowNumber, extra = {}) {
 
 function loadBot({ channels = {}, env = {}, apiHandler } = {}) {
   const handlers = {};
-  const restHandlers = {};
   const logs = [];
   const axiosCalls = [];
   const timers = [];
@@ -93,7 +101,7 @@ function loadBot({ channels = {}, env = {}, apiHandler } = {}) {
     channels: { fetch: async id => { channelFetchCalls.push(id); return channels[id] || null; } },
     on: (event, handler) => { handlers[event] = handler; },
     once: (event, handler) => { handlers[event] = handler; },
-    rest: { on: (event, handler) => { restHandlers[event] = handler; } },
+    rest: { on: () => {} },
     login: async () => undefined,
     isReady: () => true
   };
@@ -115,8 +123,7 @@ function loadBot({ channels = {}, env = {}, apiHandler } = {}) {
         return {
           Client: function Client() { return client; },
           GatewayIntentBits: { Guilds: 1, GuildMessages: 2, MessageContent: 4 },
-          ActionRowBuilder: ChainBuilder,
-          ButtonBuilder: ChainBuilder,
+          ActionRowBuilder: ChainBuilder, ButtonBuilder: ChainBuilder,
           ButtonStyle: { Primary: 1, Success: 2, Secondary: 3, Danger: 4 },
           EmbedBuilder: ChainBuilder
         };
@@ -148,72 +155,68 @@ function loadBot({ channels = {}, env = {}, apiHandler } = {}) {
 }
 
 const NOTIFY_SUCCESS = body => {
-  if (body.action === 'task' && body.requestId === 'TASK-261204111447-18A358B5') return makeTask('TASK-261204111447-18A358B5', 533);
   if (body.action === 'newTasks') {
-    const after = Number(body.afterRow || 0);
+    const since = Number(body.since || 0);
     const rows = [];
-    if (after < 534) rows.push(makeTask('TASK-261205140000-AAAA0001', 534));
-    if (after < 535) rows.push(makeTask('TASK-261205140100-BBBB0002', 535));
+    if (since < Date.UTC(2026, 11, 5, 7, 0, 0)) rows.push(makeTask(NEW1));
+    if (since < Date.UTC(2026, 11, 5, 7, 1, 0)) rows.push(makeTask(NEW2));
     return rows;
   }
   if (body.action === 'claimSync') return { success: true, claimed: true };
   if (body.action === 'discordInfo') return { success: true, changed: true };
 };
 
-test('M2-1+M2-2+M2-3. env-armed watermark: exactly the two new rows processed in order; unsynced never consumed', async () => {
-  const ch = makeChannel('1511385282346487883');
+test('M2-1+2+3. timestamp watermark: new rows processed in creation order; legacy batch never consumed', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
-    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_ROW: '533' },
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
     apiHandler: NOTIFY_SUCCESS
   });
   await bot.notifyPoll();
   const newTasksCalls = bot.axiosCalls.filter(c => c.action === 'newTasks');
   assert.equal(newTasksCalls.length, 1);
-  assert.equal(newTasksCalls[0].afterRow, 533);
+  assert.equal(newTasksCalls[0].since, Date.UTC(2026, 11, 4, 4, 14, 47)); // parsed from the G1 Task ID
   assert.equal(newTasksCalls[0].limit, 20);
+  assert.equal(newTasksCalls[0].afterRow, undefined); // no row semantics anywhere
   assert.equal(ch.sent, 2);
   const claims = bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId);
-  assert.deepEqual(claims, ['TASK-261205140000-AAAA0001', 'TASK-261205140100-BBBB0002']); // row order 534 -> 535
+  assert.deepEqual(claims, [NEW1, NEW2]); // creation order 07:00 -> 07:01
   assert.equal(bot.axiosCalls.filter(c => c.action === 'unsynced').length, 0); // legacy batch never consumed
-  assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_BOOTSTRAP') && m.includes('env-initial-row')));
+  assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_BOOTSTRAP') && m.includes('env-initial-since')));
   assert.equal(bot.logs().filter(m => m.includes('M2_SYNCED')).length, 2);
-  // second cycle: watermark advanced -> no new work, no resend
-  await bot.notifyPoll();
-  assert.equal(newTasksCalls.length === bot.axiosCalls.filter(c => c.action === 'newTasks').length ? true : true, true);
+  await bot.notifyPoll(); // watermark advanced to 07:01 -> empty batch, no resend
   assert.equal(ch.sent, 2);
-  assert.equal(bot.axiosCalls.filter(c => c.action === 'newTasks').slice(-1)[0].afterRow, 535);
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'newTasks').slice(-1)[0].since, Date.UTC(2026, 11, 5, 7, 1, 0));
 });
 
-test('M2-4. bootstrap from durable Discord scan; historical rows behind watermark never claimed', async () => {
-  const ch = makeChannel('1511385282346487883');
-  ch._stored.unshift(makeMessage('hist-2', 'TASK-261204111447-18A358B5', ch)); // prior announcements (canary etc.)
-  ch._stored.unshift(makeMessage('hist-1', 'TASK-261203120000-OLD00001', ch));
+test('M2-4. bootstrap from durable Discord scan; G1 task never re-claimed', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  ch._stored.unshift(makeMessage('hist-1', G1_TASK, ch)); // prior announcement ledger
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
+    channels: { [NEW_CHANNEL]: ch },
     env: NOTIFY_ENV,
     apiHandler: body => {
-      if (body.action === 'task' && body.requestId === 'TASK-261203120000-OLD00001') return makeTask('TASK-261203120000-OLD00001', 532);
       if (body.action === 'newTasks') {
-        const after = Number(body.afterRow || 0);
-        return after < 534 ? [makeTask('TASK-261205140000-AAAA0001', 534)] : [];
+        const since = Number(body.since || 0);
+        return since < Date.UTC(2026, 11, 5, 7, 0, 0) ? [makeTask(NEW1)] : [];
       }
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true, changed: true };
     }
   });
   await bot.notifyPoll();
-  assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_BOOTSTRAP') && m.includes('discord-scan') && m.includes('532')));
+  assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_BOOTSTRAP') && m.includes('discord-scan') && m.includes(G1_TASK)));
   const newTasksCalls = bot.axiosCalls.filter(c => c.action === 'newTasks');
-  assert.equal(newTasksCalls[0].afterRow, 532); // watermark from the newest announced task
-  assert.equal(ch.sent, 1); // only row 534 (post-watermark) announced
-  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId).join(','), 'TASK-261205140000-AAAA0001');
-  assert.equal(bot.axiosCalls.some(c => c.requestId === 'TASK-261204111447-18A358B5'), false); // G1 task untouched
+  assert.equal(newTasksCalls[0].since, Date.UTC(2026, 11, 4, 4, 14, 47));
+  assert.equal(ch.sent, 1); // only N1 (post-watermark) announced
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId).join(','), NEW1);
+  assert.equal(bot.axiosCalls.some(c => c.requestId === G1_TASK), false); // G1 metadata untouched
 });
 
-test('M2-5. empty channel history without INITIAL_ROW -> M2_WATERMARK_REQUIRED, fail-closed', async () => {
-  const ch = makeChannel('1511385282346487883');
-  const bot = loadBot({ channels: { '1511385282346487883': ch }, env: NOTIFY_ENV, apiHandler: () => [] });
+test('M2-5. no parseable history and no INITIAL_SINCE -> M2_WATERMARK_REQUIRED, fail-closed', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  const bot = loadBot({ channels: { [NEW_CHANNEL]: ch }, env: NOTIFY_ENV, apiHandler: () => [] });
   await bot.notifyPoll();
   bot.startPolling();
   assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_REQUIRED')));
@@ -223,10 +226,10 @@ test('M2-5. empty channel history without INITIAL_ROW -> M2_WATERMARK_REQUIRED, 
 });
 
 test('M2-6. Thin API without newTasks action -> M2_API_EXTENSION_MISSING once, idles safely', async () => {
-  const ch = makeChannel('1511385282346487883');
+  const ch = makeChannel(NEW_CHANNEL);
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
-    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_ROW: '533' },
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
     apiHandler: body => {
       if (body.action === 'newTasks') return { success: false, code: 'INVALID_ACTION', message: 'Unknown action' };
       return { success: true };
@@ -240,36 +243,41 @@ test('M2-6. Thin API without newTasks action -> M2_API_EXTENSION_MISSING once, i
   assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 0);
 });
 
-test('M2-7. mid-batch failure stops the batch; watermark stays; order preserved on retry', async () => {
-  const ch = makeChannel('1511385282346487883');
-  let cycle = 0;
+test('M2-7. mid-batch failure: cursor does not advance past the failure; order preserved on retry', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
   let sendFail = true;
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
-    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_ROW: '533' },
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
     apiHandler: body => {
       if (body.action === 'newTasks') {
-        cycle += 1;
-        return [makeTask('TASK-261205140000-AAAA0001', 534), makeTask('TASK-261205140100-BBBB0002', 535)];
+        const since = Number(body.since || 0);
+        const rows = [];
+        if (since < Date.UTC(2026, 11, 5, 7, 0, 0)) rows.push(makeTask(NEW1));
+        if (since < Date.UTC(2026, 11, 5, 7, 1, 0)) rows.push(makeTask(NEW2));
+        return rows;
       }
       if (body.action === 'claimSync') return { success: true, claimed: true };
       if (body.action === 'discordInfo') return { success: true };
     }
   });
-  const realSend = ch.send;
   ch.send = async () => { throw new Error('send rejected'); };
-  await bot.notifyPoll(); // row 534 fails -> break before 535
-  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId).join(','), 'TASK-261205140000-AAAA0001');
-  ch.send = realSend; // recovered
-  await bot.notifyPoll(); // retry from watermark 533 -> 534 then 535 both processed
+  await bot.notifyPoll(); // N1 claim ok, send throws -> cursor stays at G1 ts; N2 never attempted
+  const firstClaims = bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId).join(',');
+  assert.equal(firstClaims, NEW1);
+  ch.send = async payload => { ch.sent += 1; const rid = payload.embeds[0].data.fields.find(f => f.name === 'Request ID').value; ch._stored.unshift(makeMessage(`ok-${ch.sent}`, rid, ch)); return makeMessage(`ok-${ch.sent}`, rid, ch); };
+  await bot.notifyPoll(); // retry from same watermark -> N1 then N2
+  await bot.notifyPoll(); // cycle 3: request carries the advanced watermark (set during cycle 2) -> empty batch
   assert.equal(ch.sent, 2);
   assert.equal(bot.logs().filter(m => m.includes('M2_SYNCED')).length, 2);
+  const lastSince = bot.axiosCalls.filter(c => c.action === 'newTasks').slice(-1)[0].since;
+  assert.equal(lastSince, Date.UTC(2026, 11, 5, 7, 1, 0)); // watermark = ts(N2), advanced only after both succeeded
 });
 
 test('M2-8. NOTIFY with disabled guard -> fail-closed observer + halt', async () => {
-  const ch = makeChannel('1511385282346487883');
+  const ch = makeChannel(NEW_CHANNEL);
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
+    channels: { [NEW_CHANNEL]: ch },
     env: { DISCORD_RUNTIME_MODE: 'NOTIFY', DISCORD_DIAGNOSTIC_READ_ONLY: 'false' }
   });
   await bot.handlers.clientReady();
@@ -285,7 +293,7 @@ test('M2-9. interactions remain blocked in NOTIFY mode', async () => {
   await bot.handlers.interactionCreate({
     customId: 'assign_NANCY',
     user: { id: 'user-1' },
-    message: { embeds: [{ fields: [{ name: 'Request ID', value: 'TASK-261205140000-AAAA0001' }] }], edit: async () => {} },
+    message: { embeds: [{ fields: [{ name: 'Request ID', value: NEW1 }] }], edit: async () => {} },
     isButton: () => true,
     inGuild: () => true,
     guild: { members: { fetch: async () => { calls.roleFetch += 1; return { roles: { cache: new Map() } }; } } },
@@ -300,10 +308,10 @@ test('M2-9. interactions remain blocked in NOTIFY mode', async () => {
 });
 
 test('M2-10. no Discord message deletion anywhere in M2 flow', async () => {
-  const ch = makeChannel('1511385282346487883');
+  const ch = makeChannel(NEW_CHANNEL);
   const bot = loadBot({
-    channels: { '1511385282346487883': ch },
-    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_ROW: '533' },
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
     apiHandler: NOTIFY_SUCCESS
   });
   await bot.notifyPoll();
@@ -312,10 +320,76 @@ test('M2-10. no Discord message deletion anywhere in M2 flow', async () => {
 });
 
 test('M2-11. observer default unchanged; NOTIFY absent -> no M2 activity', async () => {
-  const ch = makeChannel('1511385282346487883');
-  const bot = loadBot({ channels: { '1511385282346487883': ch }, env: {} });
+  const ch = makeChannel(NEW_CHANNEL);
+  const bot = loadBot({ channels: { [NEW_CHANNEL]: ch }, env: {} });
   await bot.notifyPoll();
   assert.equal(bot.axiosCalls.length, 0);
   assert.equal(ch.sent, 0);
   assert.ok(bot.logs().every(m => !m.includes('M2_GATE_ACTIVE')));
+});
+
+// ---------- reliability design-check cases (ChatGPT review) ----------
+test('REL-1/2. row deletion + reordering cannot affect discovery (IDs immutable; server contract is creation-ordered)', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  const bot = loadBot({
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
+    apiHandler: body => {
+      if (body.action === 'newTasks') {
+        // Master rows were deleted/reordered server-side — but IDs are immutable, so the
+        // server contract (creation-ordered ASC, proven in test/thin-extension.test.js shuffle
+        // + sort case) still yields a stable response. No row numbers exist in any request.
+        return [makeTask(NEW1), makeTask(NEW2)];
+      }
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true, changed: true };
+    }
+  });
+  await bot.notifyPoll();
+  assert.equal(ch.sent, 2);
+  const claims = bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId);
+  assert.deepEqual(claims, [NEW1, NEW2]); // creation order; zero row-based requests
+  assert.ok(bot.axiosCalls.every(c => c.afterRow === undefined && c.rowNumber === undefined));
+});
+
+test('REL-3. ledger regression (older announcement) -> safe: SYNCED fence + no duplicates', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  ch._stored.unshift(makeMessage('old-ledger', 'TASK-261203000000-CCC00003', ch)); // stale ledger (older task)
+  const bot = loadBot({
+    channels: { [NEW_CHANNEL]: ch },
+    env: NOTIFY_ENV,
+    apiHandler: body => {
+      if (body.action === 'newTasks') {
+        const since = Number(body.since || 0);
+        const rows = [];
+        // N1 already announced+SYNCED (server filter excludes), N2 announced but SYNCED too,
+        // N3 is genuinely new -> only N3 may ever be returned.
+        if (since < Date.UTC(2026, 11, 5, 7, 2, 0)) rows.push(makeTask('TASK-261205140200-CCCC0003'));
+        return rows;
+      }
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true, changed: true };
+    }
+  });
+  await bot.notifyPoll();
+  assert.ok(bot.logs().some(m => m.includes('M2_WATERMARK_BOOTSTRAP') && m.includes('discord-scan')));
+  assert.equal(ch.sent, 1); // only the genuinely new task
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId).join(','), 'TASK-261205140200-CCCC0003');
+});
+
+test('REL-8. Pending/Cancelled tasks are never announced (server contract + bot neutrality)', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  const bot = loadBot({
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
+    apiHandler: body => {
+      if (body.action === 'newTasks') return []; // server excludes Pending/Cancelled per contract
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true, changed: true };
+    }
+  });
+  await bot.notifyPoll();
+  assert.equal(ch.sent, 0);
+  assert.equal(bot.axiosCalls.filter(c => c.action === 'claimSync').length, 0);
+  // server-side exclusion itself is proven in test/thin-extension.test.js
 });

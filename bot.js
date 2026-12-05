@@ -47,13 +47,17 @@ const canaryConfig = (() => {
   const mode = String(process.env.DISCORD_RUNTIME_MODE || '').trim().toUpperCase();
   if (!mode || mode === 'OBSERVER') return { mode: 'OBSERVER' };
   if (mode === 'NOTIFY') {
-    // M2: automatic notification for post-watermark rows ONLY. Backlog protection = row watermark
-    // bootstrapped from the durable Discord channel scan; legacy unsynced batch is never consumed.
+    // M2: automatic notification for post-watermark tasks ONLY. Watermark = creation timestamp
+    // parsed from the immutable Request ID (TASK-<yyMMddHHmmss>-<hex>, ICT clock) — immune to
+    // master row deletion/insertion/reordering. Backlog protection: tasks at/before the watermark
+    // are never discovered; legacy unsynced batch is never consumed.
     if (!/^\d{15,22}$/.test(String(cfg.newChannel || '').trim())) { console.error('M2_CONFIG_INVALID', { reason: 'invalid_notification_channel' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
     if (!diagnosticReadOnly) { console.error('M2_CONFIG_INVALID', { reason: 'guard_must_remain_enabled' }); return { mode: 'OBSERVER', requestedInvalid: true }; }
-    const initialRaw = String(process.env.DISCORD_NOTIFY_INITIAL_ROW || '').trim();
-    const initialRow = /^\d+$/.test(initialRaw) ? parseInt(initialRaw, 10) : null;
-    return { mode: 'NOTIFY', initialRow };
+    const initialRaw = String(process.env.DISCORD_NOTIFY_INITIAL_SINCE || '').trim();
+    let initialSince = null;
+    if (/^TASK-[0-9]{12}-[0-9A-Fa-f]{8}$/.test(initialRaw)) initialSince = parseTaskCreatedMs(initialRaw);
+    else if (/^\d{13}$/.test(initialRaw)) initialSince = parseInt(initialRaw, 10);
+    return { mode: 'NOTIFY', initialSince };
   }
   if (mode !== 'CANARY') { console.error('CANARY_CONFIG_INVALID', { reason: 'unknown_runtime_mode', mode }); return { mode: 'OBSERVER', requestedInvalid: true }; }
   const taskId = String(process.env.DISCORD_CANARY_TASK_ID || '').trim().toUpperCase();
@@ -69,7 +73,17 @@ const canaryChannelId = canaryConfig.channelId || null;
 // Review finding #1 fix: when canary was EXPLICITLY requested but the config is invalid, the pre-existing
 // guard=false full-sync path must NOT boot (halt instead) — default OBSERVER (no RUNTIME_MODE) is untouched.
 const canaryRequestedInvalid = canaryConfig.requestedInvalid === true;
-const notifyInitialRow = canaryConfig.initialRow !== undefined ? canaryConfig.initialRow : null;
+const notifyInitialSince = canaryConfig.initialSince !== undefined ? canaryConfig.initialSince : null;
+// G1 root-cause companion: parse the creation clock embedded in the canonical Request ID
+// (TASK-<yyMMddHHmmss>-<8 hex>, Asia/Ho_Chi_Minh per makeUniqueRequestId). Deterministic + immutable.
+function parseTaskCreatedMs(requestId) {
+  const m = /^TASK-([0-9]{12})-([0-9A-Fa-f]{8})$/.exec(String(requestId || '').trim());
+  if (!m) return null;
+  const s = m[1];
+  const ms = Date.UTC(2000 + parseInt(s.slice(0, 2), 10), parseInt(s.slice(2, 4), 10) - 1, parseInt(s.slice(4, 6), 10),
+    parseInt(s.slice(6, 8), 10) - 7, parseInt(s.slice(8, 10), 10), parseInt(s.slice(10, 12), 10));
+  return Number.isFinite(ms) ? ms : null;
+}
 console.log('DISCORD_RUNTIME_MODE', { mode: runtimeMode, canaryTaskId, canaryChannelId: canaryChannelId || null });
 const client = new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent],rest:{retries:0, rejectOnRateLimit:(d)=>Boolean(d)&&d.route==='/gateway/bot', invalidRequestWarningInterval:100, timeout:15e3, offset:50, globalRequestsPerSecond:50}});
 // DIAG-06E-P2c-R13 PATCH B - bounded gateway 429 + safe observability.
@@ -372,27 +386,24 @@ async function canaryPoll() {
 // Watermark = master row number of the newest announced task. Bootstrapped from the DURABLE Discord
 // channel scan (server SYNCED fence covers any scan-window loss). Legacy unsynced batch is never
 // consumed in NOTIFY mode, so the 100-row cap + historical backlog can never starve or leak sends.
-let notifyWatermarkRow = null;
+let notifyWatermarkSince = null; // epoch ms — immutable creation-timestamp boundary
 let m2ApiMissingLogged = false;
 async function notifyBootstrap(channel) {
-  if (notifyInitialRow !== null) {
-    notifyWatermarkRow = notifyInitialRow;
-    console.log('M2_WATERMARK_BOOTSTRAP', { row: notifyWatermarkRow, from: 'env-initial-row' });
+  if (notifyInitialSince !== null) {
+    notifyWatermarkSince = notifyInitialSince;
+    console.log('M2_WATERMARK_BOOTSTRAP', { since: notifyWatermarkSince, from: 'env-initial-since' });
     return;
   }
   const scan = await scanRecentTasks(channel, 300);
-  const newestAnnouncedId = scan.found.keys().next().value; // scan.found is newest-first
-  if (!newestAnnouncedId) {
-    console.error('M2_WATERMARK_REQUIRED: no announcement history and no DISCORD_NOTIFY_INITIAL_ROW; refusing to start (backlog protection)');
-    return;
+  for (const reqId of scan.found.keys()) { // newest-first; skip unparseable entries, keep scanning older
+    const ts = parseTaskCreatedMs(reqId);
+    if (ts !== null) {
+      notifyWatermarkSince = ts;
+      console.log('M2_WATERMARK_BOOTSTRAP', { since: ts, from: 'discord-scan', taskId: reqId });
+      return;
+    }
   }
-  const task = await api('task', { requestId: newestAnnouncedId });
-  if (!task || !task.requestId || typeof task.rowNumber !== 'number') {
-    console.error('M2_API_EXTENSION_MISSING: task response lacks rowNumber (Thin extension not deployed); set DISCORD_NOTIFY_INITIAL_ROW to arm manually');
-    return;
-  }
-  notifyWatermarkRow = task.rowNumber;
-  console.log('M2_WATERMARK_BOOTSTRAP', { row: notifyWatermarkRow, from: 'discord-scan', taskId: newestAnnouncedId });
+  console.error('M2_WATERMARK_REQUIRED: no parseable announcement history and no DISCORD_NOTIFY_INITIAL_SINCE; refusing to start (backlog protection)');
 }
 async function notifyPoll() {
   if (runtimeMode !== 'NOTIFY') return;
@@ -401,10 +412,10 @@ async function notifyPoll() {
   try {
     const channel = await client.channels.fetch(cfg.newChannel);
     if (!channel || typeof channel.send !== 'function' || !channel.messages) throw new Error('Notification channel is not sendable/readable');
-    if (notifyWatermarkRow === null) { await notifyBootstrap(channel); if (notifyWatermarkRow === null) return; }
+    if (notifyWatermarkSince === null) { await notifyBootstrap(channel); if (notifyWatermarkSince === null) return; }
     let batch;
     try {
-      batch = await api('newTasks', { afterRow: notifyWatermarkRow, limit: 20 });
+      batch = await api('newTasks', { since: notifyWatermarkSince, limit: 20 });
     } catch (err) {
       if (!m2ApiMissingLogged && /INVALID_ACTION/.test(err.message)) {
         m2ApiMissingLogged = true;
@@ -416,41 +427,42 @@ async function notifyPoll() {
     }
     if (!Array.isArray(batch)) throw new Error('newTasks returned non-array');
     for (const task of batch) {
-      const row = Number(task.rowNumber);
-      if (!task || !task.requestId || !Number.isFinite(row) || row <= notifyWatermarkRow) continue;
-      if (processing.has(task.requestId)) continue;
-      processing.add(task.requestId);
+      const ts = parseTaskCreatedMs(task && task.requestId);
+      if (ts === null || ts <= notifyWatermarkSince) continue;
+      const requestId = String(task.requestId).trim();
+      if (processing.has(requestId)) continue;
+      processing.add(requestId);
       try {
         const scan = await scanRecentTasks(channel, 300);
-        let existing = scan.found.get(String(task.requestId).trim().toUpperCase());
+        let existing = scan.found.get(requestId.toUpperCase());
         if (task.messageId && !existing) {
           try { existing = await channel.messages.fetch(String(task.messageId)); } catch (_) {}
         }
         if (existing) {
-          console.log('M2_PERSIST_RESULT', { path: 'reconcile-scan', requestId: task.requestId, messageId: existing.id });
-          await api('discordInfo', { requestId: task.requestId, messageId: existing.id, channelId: existing.channel.id, messageUrl: existing.url });
-          notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
+          console.log('M2_PERSIST_RESULT', { path: 'reconcile-scan', requestId, messageId: existing.id });
+          await api('discordInfo', { requestId, messageId: existing.id, channelId: existing.channel.id, messageUrl: existing.url });
+          notifyWatermarkSince = Math.max(notifyWatermarkSince, ts);
           continue; // already posted; never resend
         }
         const state = String(task.syncStatus || '').toUpperCase();
         if (state === 'POSTING' || state === 'RECONCILE_REQUIRED' || task.messageId) {
-          if (!warnings.has(task.requestId)) console.error(`M2_RECONCILE_MANUALLY: ${task.requestId} in state ${state || 'HAS_MESSAGE_ID'}; not automatically reposting`);
-          warnings.add(task.requestId);
-          notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
+          if (!warnings.has(requestId)) console.error(`M2_RECONCILE_MANUALLY: ${requestId} in state ${state || 'HAS_MESSAGE_ID'}; not automatically reposting`);
+          warnings.add(requestId);
+          notifyWatermarkSince = Math.max(notifyWatermarkSince, ts);
           continue;
         }
-        const claim = await api('claimSync', { requestId: task.requestId });
-        console.log('M2_CLAIM_RESULT', { requestId: task.requestId, claimed: Boolean(claim.claimed), reason: claim.reason || null });
-        if (!claim.claimed) { notifyWatermarkRow = Math.max(notifyWatermarkRow, row); continue; }
+        const claim = await api('claimSync', { requestId });
+        console.log('M2_CLAIM_RESULT', { requestId, claimed: Boolean(claim.claimed), reason: claim.reason || null });
+        if (!claim.claimed) { notifyWatermarkSince = Math.max(notifyWatermarkSince, ts); continue; }
         const msg = await channel.send({ embeds: [createTaskEmbed(task, '📋 TASK MỚI')], allowedMentions: { parse: [] } });
-        console.log('M2_SEND_RESULT', { requestId: task.requestId, messageId: msg.id, row });
-        const persist = await api('discordInfo', { requestId: task.requestId, messageId: msg.id, channelId: channel.id, messageUrl: msg.url });
-        console.log('M2_PERSIST_RESULT', { requestId: task.requestId, changed: Boolean(persist.changed), messageId: msg.id });
-        notifyWatermarkRow = Math.max(notifyWatermarkRow, row);
-        console.log('M2_SYNCED:', task.requestId, msg.id, 'row', row);
+        console.log('M2_SEND_RESULT', { requestId, messageId: msg.id });
+        const persist = await api('discordInfo', { requestId, messageId: msg.id, channelId: channel.id, messageUrl: msg.url });
+        console.log('M2_PERSIST_RESULT', { requestId, changed: Boolean(persist.changed), messageId: msg.id });
+        notifyWatermarkSince = Math.max(notifyWatermarkSince, ts);
+        console.log('M2_SYNCED:', requestId, msg.id);
       } catch (err) {
         console.error('M2_TASK_ERROR:', task && task.requestId, err.message);
-        break; // stop at first failure; watermark stays at last success; order preserved for retry
+        break; // cursor does NOT advance past a failure; order preserved for retry
       } finally { processing.delete(task && task.requestId); }
     }
   } catch (err) { console.error('M2_POLL_ERROR:', err.message); }
