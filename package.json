@@ -4,7 +4,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node --test test/canary-gate.test.js"
+    "test": "node --test test/m3-interactive.test.js test/thin-m3.test.js test/m2-notification.test.js test/canary-gate.test.js test/thin-extension.test.js"
   },
   "dependencies": {
     "axios": "^1.7.2",
