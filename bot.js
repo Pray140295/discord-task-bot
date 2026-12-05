@@ -428,7 +428,9 @@ async function notifyPoll() {
     if (!Array.isArray(batch)) throw new Error('newTasks returned non-array');
     for (const task of batch) {
       const ts = parseTaskCreatedMs(task && task.requestId);
-      if (ts === null || ts <= notifyWatermarkSince) continue;
+      // Inclusive boundary (>=): two tasks created in the same second can straddle two polls —
+      // strict > would silently lose the straggler. The SYNCED fence prevents duplicates.
+      if (ts === null || ts < notifyWatermarkSince) continue;
       const requestId = String(task.requestId).trim();
       if (processing.has(requestId)) continue;
       processing.add(requestId);

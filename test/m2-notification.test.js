@@ -328,6 +328,26 @@ test('M2-11. observer default unchanged; NOTIFY absent -> no M2 activity', async
   assert.ok(bot.logs().every(m => !m.includes('M2_GATE_ACTIVE')));
 });
 
+test('M2-12. same-second tasks: both announced, none silently lost (inclusive boundary)', async () => {
+  const ch = makeChannel(NEW_CHANNEL);
+  // Two tasks created in the SAME second (identical embedded clock)
+  const bot = loadBot({
+    channels: { [NEW_CHANNEL]: ch },
+    env: { ...NOTIFY_ENV, DISCORD_NOTIFY_INITIAL_SINCE: G1_TASK },
+    apiHandler: body => {
+      if (body.action === 'newTasks') return [makeTask('TASK-261205160000-EFFF0007'), makeTask('TASK-261205160000-F0000008')];
+      if (body.action === 'claimSync') return { success: true, claimed: true };
+      if (body.action === 'discordInfo') return { success: true, changed: true };
+    }
+  });
+  await bot.notifyPoll();
+  assert.equal(ch.sent, 2); // both same-second tasks announced
+  assert.deepEqual(bot.axiosCalls.filter(c => c.action === 'claimSync').map(c => c.requestId),
+    ['TASK-261205160000-EFFF0007', 'TASK-261205160000-F0000008']);
+  await bot.notifyPoll(); // watermark = that same second; SYNCED fence prevents duplicates
+  assert.equal(ch.sent, 2);
+});
+
 // ---------- reliability design-check cases (ChatGPT review) ----------
 test('REL-1/2. row deletion + reordering cannot affect discovery (IDs immutable; server contract is creation-ordered)', async () => {
   const ch = makeChannel(NEW_CHANNEL);

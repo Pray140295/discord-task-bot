@@ -130,6 +130,18 @@ test('bounds: limit clamped to <=50, default 20; empty sheet -> []', () => {
   assert.deepEqual(empty.call({ action: 'newTasks', since: 0 }), []);
 });
 
+test('same-second straggler: task at the watermark second is still discovered (inclusive >=)', () => {
+  const rows = [
+    makeRow(ids.g1, 'Assigned', 'SYNCED', '1578679644704739401'), // announced at its own second
+    makeRow('TASK-261205160000-EFFF0007', 'New', 'SYNCED', '1578679644705001'), // announced, same second as straggler
+    makeRow('TASK-261205160000-F0000008', 'New', '', '') // straggler created in the SAME second, not yet announced
+  ];
+  const t = buildSandbox(rows);
+  // watermark = the shared creation second (advanced by the announced sibling)
+  const res = t.call({ action: 'newTasks', since: Date.UTC(2026, 11, 5, 9, 0, 0) });
+  assert.deepEqual(res.map(x => x.requestId), ['TASK-261205160000-F0000008']); // SYNCED sibling excluded; straggler discovered
+});
+
 test('existing contracts preserved: task response shape unchanged; existing actions still dispatched', () => {
   const rows = [makeRow(ids.g1, 'Assigned', 'SYNCED', '1578679644704739401')];
   const t = buildSandbox(rows);
